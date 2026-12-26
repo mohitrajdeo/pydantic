@@ -2640,3 +2640,167 @@ def test_discriminator_with_default_required_in_json_schema() -> None:
         'required': ['pet_type'],
     }
     assert 'required' not in ta.json_schema(mode='serialization')
+
+
+def test_discriminator_nullable_literal_field() -> None:
+    """https://github.com/pydantic/pydantic/issues/14563"""
+
+    class A(BaseModel):
+        kind: Literal['a'] | None
+
+    class B(BaseModel):
+        kind: Literal['b']
+
+    class ModelNullable(BaseModel):
+        item: Annotated[A | B, Field(discriminator='kind')]
+
+    assert isinstance(ModelNullable(item={'kind': 'a'}).item, A)
+    assert ModelNullable(item={'kind': None}).item == A(kind=None)
+    assert isinstance(ModelNullable(item={'kind': 'b'}).item, B)
+
+    with pytest.raises(ValidationError) as exc_info:
+        ModelNullable(item={'kind': 'c'})
+    assert exc_info.value.errors()[0]['type'] == 'union_tag_invalid'
+
+    class AUnion(BaseModel):
+        kind: Literal['a'] | Literal['a1'] | None
+
+    class ModelNullableUnion(BaseModel):
+        item: Annotated[AUnion | B, Field(discriminator='kind')]
+
+    assert ModelNullableUnion(item={'kind': 'a'}).item == AUnion(kind='a')
+    assert ModelNullableUnion(item={'kind': 'a1'}).item == AUnion(kind='a1')
+    assert ModelNullableUnion(item={'kind': None}).item == AUnion(kind=None)
+    assert ModelNullableUnion(item={'kind': 'b'}).item == B(kind='b')
+
+    with pytest.raises(ValidationError) as exc_info:
+        ModelNullableUnion(item={'kind': 'invalid'})
+    assert exc_info.value.errors()[0]['type'] == 'union_tag_invalid'
+
+    # Duplicate None across two nullable discriminator fields must still be rejected
+    class BNullable(BaseModel):
+        kind: Literal['b'] | None
+
+    with pytest.raises(TypeError, match="Value None for discriminator 'kind' mapped to multiple choices"):
+        TypeAdapter(Annotated[A | BNullable, Field(discriminator='kind')])
+
+    # Non-literal nullable discriminator field must still be rejected
+    class InvalidNullable(BaseModel):
+        kind: str | None
+
+    with pytest.raises(PydanticUserError) as user_exc:
+        TypeAdapter(Annotated[InvalidNullable | B, Field(discriminator='kind')])
+    assert user_exc.value.code == 'discriminator-needs-literal'
+
+
+def test_discriminator_reused_type_alias_type_field() -> None:
+    """https://github.com/pydantic/pydantic/issues/14563"""
+
+    TagA = TypeAliasType('TagA', Literal['a'])
+
+    class C(BaseModel):
+        kind: TagA
+        other: TagA
+
+    class D(BaseModel):
+        kind: Literal['d']
+
+    class ModelTypeAlias(BaseModel):
+        item: Annotated[C | D, Field(discriminator='kind')]
+
+    assert ModelTypeAlias(item={'kind': 'a', 'other': 'a'}).item == C(kind='a', other='a')
+    assert ModelTypeAlias(item={'kind': 'd'}).item == D(kind='d')
+
+    with pytest.raises(ValidationError) as exc_info:
+        ModelTypeAlias(item={'kind': 'x', 'other': 'a'})
+    assert exc_info.value.errors()[0]['type'] == 'union_tag_invalid'
+
+
+def test_discriminator_single_use_type_alias_type_in_typed_dict() -> None:
+    """https://github.com/pydantic/pydantic/issues/14563"""
+
+    TagT = TypeAliasType('TagT', Literal['t'])
+
+    class TD1(TypedDict):
+        kind: TagT
+
+    class TD2(TypedDict):
+        kind: Literal['u']
+
+    ta = TypeAdapter(Annotated[TD1 | TD2, Field(discriminator='kind')])
+
+    assert ta.validate_python({'kind': 't'}) == {'kind': 't'}
+    assert ta.validate_python({'kind': 'u'}) == {'kind': 'u'}
+
+    with pytest.raises(ValidationError) as exc_info:
+        ta.validate_python({'kind': 'v'})
+    assert exc_info.value.errors()[0]['type'] == 'union_tag_invalid'
+
+
+def test_discriminator_reused_root_model_literal_field() -> None:
+    """https://github.com/pydantic/pydantic/issues/14563"""
+
+    class TagRoot(RootModel[Literal['r']]):
+        pass
+
+    class R1(BaseModel):
+        kind: TagRoot
+        other: TagRoot
+
+    class R2(BaseModel):
+        kind: Literal['s']
+
+    class ModelRootRef(BaseModel):
+        item: Annotated[R1 | R2, Field(discriminator='kind')]
+
+    parsed = ModelRootRef(item={'kind': 'r', 'other': 'r'}).item
+    assert isinstance(parsed, R1)
+    assert parsed.kind.root == 'r'
+    assert parsed.other.root == 'r'
+    assert ModelRootRef(item={'kind': 's'}).item == R2(kind='s')
+
+    with pytest.raises(ValidationError) as exc_info:
+        ModelRootRef(item={'kind': 'z'})
+    assert exc_info.value.errors()[0]['type'] == 'union_tag_invalid'
+
+
+def test_discriminator_definition_ref_missing_and_recursive() -> None:
+    """https://github.com/pydantic/pydantic/issues/14563"""
+    from pydantic._internal._discriminated_union import MissingDefinitionForUnionRef
+
+    # Missing definition raises MissingDefinitionForUnionRef so schema generation can defer
+    td_schema = core_schema.typed_dict_schema(
+        {'kind': core_schema.typed_dict_field(core_schema.definition_reference_schema('missing-tag-ref'))}
+    )
+    union_schema = core_schema.union_schema([td_schema])
+    with pytest.raises(MissingDefinitionForUnionRef) as missing_exc:
+        apply_discriminator(union_schema, 'kind', definitions={})
+    assert missing_exc.value.ref == 'missing-tag-ref'
+
+    # Self-referential TypeAliasType in discriminator field must not recurse infinitely
+    RecTag = TypeAliasType('RecTag', "Literal['a'] | RecTag")
+
+    class RecModel(BaseModel):
+        kind: RecTag
+
+    class OtherModel(BaseModel):
+        kind: Literal['b']
+
+    with pytest.raises(PydanticUserError) as user_exc:
+        TypeAdapter(Annotated[RecModel | OtherModel, Field(discriminator='kind')])
+    assert user_exc.value.code == 'discriminator-needs-literal'
+
+    # Nullable TypeAliasType reused across fields (combines nullable + definition-ref)
+    TagNullable = TypeAliasType('TagNullable', Literal['x'] | None)
+
+    class M1(BaseModel):
+        kind: TagNullable
+        other: TagNullable
+
+    class M2(BaseModel):
+        kind: Literal['y']
+
+    ta = TypeAdapter(Annotated[M1 | M2, Field(discriminator='kind')])
+    assert ta.validate_python({'kind': None, 'other': 'x'}) == M1(kind=None, other='x')
+    assert ta.validate_python({'kind': 'x', 'other': None}) == M1(kind='x', other=None)
+    assert ta.validate_python({'kind': 'y'}) == M2(kind='y')
